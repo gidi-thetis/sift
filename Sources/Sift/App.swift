@@ -50,6 +50,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    /// Quitting during a copy or move asks first, then cancels it (the item being copied is
+    /// removed, finished ones stay) and quits once it has stopped.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let running = TransferController.active
+        guard !running.isEmpty else { return .terminateNow }
+        if !TestMode.isActive {
+            let alert = NSAlert()
+            alert.messageText = "Stop the copy and quit?"
+            alert.informativeText = "Items that haven’t been copied or moved yet will stay where they are."
+            alert.addButton(withTitle: "Stop and Quit")
+            alert.addButton(withTitle: "Continue").keyEquivalent = "\u{1b}"
+            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        }
+        TransferController.whenAllFinished = { NSApp.reply(toApplicationShouldTerminate: true) }
+        for transfer in running { transfer.cancel(nil) }
+        return .terminateLater
+    }
+
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     /// Folders dropped on the Dock icon or opened with `open -a Sift <folder>`.

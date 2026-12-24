@@ -193,20 +193,259 @@ final class TempDir {
 
     // MARK: Copy / move
 
-    @Test func copyPlanAvoidsClashes() throws {
-        let src = try tmp.dir("src")
-        let other = try tmp.dir("other")
+    func text(_ path: String) -> String? {
+        try? String(contentsOf: tmp.url.appendingPathComponent(path), encoding: .utf8)
+    }
+
+    @Test func planMarksTakenNamesAsConflicts() throws {
+        let a = try tmp.file("src/a.txt", "new")
+        let b = try tmp.file("src/b.txt")
+        let dest = try tmp.dir("dest")
+        try tmp.file("dest/a.txt", "old")
+        let plan = FileOperations.plan([a, b], into: dest, move: false)
+        #expect(plan.map(\.destination.lastPathComponent) == ["a.txt", "b.txt"])
+        #expect(plan.map(\.conflict) == [true, false])
+        #expect(plan.allSatisfy { !$0.replace })
+    }
+
+    @Test func resolveAppliesEachChoice() throws {
+        let dest = try tmp.dir("dest")
+        let sources = try ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"].map { name in
+            try tmp.file("dest/\(name)", "old")
+            return try tmp.file("src/\(name)", "new")
+        }
+        let plan = FileOperations.plan(sources, into: dest, move: false)
+        #expect(plan.allSatisfy { $0.conflict })
+        let resolved = FileOperations.resolve(plan, choices: [0: .replace, 1: .keepBoth, 2: .skip, 4: .keepBoth])
+        #expect(resolved.map(\.destination.lastPathComponent) == ["a.txt", "b (2).txt", "e (2).txt"])
+        #expect(resolved.map(\.replace) == [true, false, false])
+        #expect(resolved.allSatisfy { !$0.conflict })
+    }
+
+    @Test func sameNamesInOneBatchAreNumberedInOrder() throws {
         let a1 = try tmp.file("src/a.txt", "1")
         let a2 = try tmp.file("other/a.txt", "2")
         let dest = try tmp.dir("dest")
-        try tmp.file("dest/a.txt", "existing")
         let plan = FileOperations.plan([a1, a2], into: dest, move: false)
-        #expect(plan.map(\.destination.lastPathComponent) == ["a copy.txt", "a copy 2.txt"])
-        let (done, error) = FileOperations.execute(plan, move: false)
+        #expect(plan.map(\.destination.lastPathComponent) == ["a.txt", "a (2).txt"])
+        #expect(plan.map(\.conflict) == [false, false])
+
+        try tmp.file("dest/a.txt", "existing")
+        let clash = FileOperations.plan([a1, a2], into: dest, move: false)
+        #expect(clash.map(\.conflict) == [true, false])
+        let kept = FileOperations.resolve(clash, choices: [0: .keepBoth])
+        #expect(kept.map(\.destination.lastPathComponent) == ["a (2).txt", "a (3).txt"])
+        #expect(FileOperations.resolve(clash, choices: [0: .skip]).map(\.destination.lastPathComponent) == ["a (2).txt"])
+        let (done, error) = FileOperations.execute(kept, move: false)
         #expect(error == nil && done.count == 2)
-        #expect(tmp.names("dest") == ["a copy 2.txt", "a copy.txt", "a.txt"])
-        #expect(tmp.names("src") == ["a.txt"] && tmp.names("other") == ["a.txt"])
-        _ = (src, other)
+        #expect(tmp.names("dest") == ["a (2).txt", "a (3).txt", "a.txt"])
+        #expect(text("dest/a.txt") == "existing" && text("dest/a (2).txt") == "1" && text("dest/a (3).txt") == "2")
+    }
+
+    @Test func numberedNames() throws {
+        let dir = tmp.url
+        #expect(FileOperations.numberedDestination(for: "a.txt", in: dir).lastPathComponent == "a (2).txt")
+        try tmp.file("a (2).txt")
+        #expect(FileOperations.numberedDestination(for: "a.txt", in: dir).lastPathComponent == "a (3).txt")
+        #expect(FileOperations.numberedDestination(for: "a (2).txt", in: dir).lastPathComponent == "a (3).txt")
+        #expect(FileOperations.numberedDestination(for: "a (9).txt", in: dir).lastPathComponent == "a (10).txt")
+        #expect(FileOperations.numberedDestination(for: "README", in: dir).lastPathComponent == "README (2)")
+        #expect(FileOperations.numberedDestination(for: ".hidden", in: dir).lastPathComponent == ".hidden (2)")
+        #expect(FileOperations.numberedDestination(for: "v1.2", in: dir, keepsExtension: false).lastPathComponent == "v1.2 (2)")
+        let reserved: Set = [dir.appendingPathComponent("B (2).TXT").path]
+        #expect(FileOperations.numberedDestination(for: "b.txt", in: dir, reserved: reserved).lastPathComponent
+            == "b (3).txt", "reserved names are compared ignoring case")
+    }
+
+    @Test func keepBothKeepsDotsInFolderNames() throws {
+        let src = try tmp.dir("src/v1.2")
+        try tmp.dir("dest/v1.2")
+        let plan = FileOperations.plan([src], into: tmp.url.appendingPathComponent("dest"), move: false)
+        let kept = FileOperations.resolve(plan, choices: [0: .keepBoth])
+        #expect(kept.map(\.destination.lastPathComponent) == ["v1.2 (2)"])
+    }
+
+    @Test func replaceOnCopyTrashesTheOldItemAndUndoBringsItBack() throws {
+        let a = try tmp.file("src/a.txt", "new")
+        let dest = try tmp.dir("dest")
+        try tmp.file("dest/a.txt", "old")
+        let steps = FileOperations.resolve(FileOperations.plan([a], into: dest, move: false), choices: [0: .replace])
+        let (done, error) = FileOperations.execute(steps, move: false)
+        #expect(error == nil)
+        #expect(text("dest/a.txt") == "new" && text("src/a.txt") == "new")
+        #expect(done.first?.replaced?.deletingLastPathComponent().lastPathComponent == ".FakeTrash")
+        #expect(try String(contentsOf: done[0].replaced!, encoding: .utf8) == "old")
+        FileOperations.registerUndo(for: done, move: false, undo: undo)
+        undo.undo()
+        #expect(text("dest/a.txt") == "old")
+        #expect(tmp.names("dest") == ["a.txt"] && text("src/a.txt") == "new")
+    }
+
+    @Test(arguments: [false, true]) func replaceOnMoveAndUndo(acrossVolumes: Bool) throws {
+        let a = try tmp.file("src/a.txt", "new")
+        let dest = try tmp.dir("dest")
+        try tmp.file("dest/a.txt", "old")
+        let steps = FileOperations.resolve(FileOperations.plan([a], into: dest, move: true), choices: [0: .replace])
+        let job = TransferJob(steps, move: true)
+        job.alwaysCopy = acrossVolumes
+        let outcome = job.run()
+        #expect(outcome.error == nil && !outcome.cancelled)
+        #expect(text("dest/a.txt") == "new" && !tmp.exists("src/a.txt"))
+        FileOperations.registerUndo(for: outcome.done, move: true, undo: undo)
+        undo.undo()
+        #expect(text("src/a.txt") == "new" && text("dest/a.txt") == "old")
+        #expect(tmp.names(".FakeTrash").isEmpty)
+        undo.redo()
+        #expect(text("dest/a.txt") == "new" && !tmp.exists("src/a.txt"))
+        #expect(tmp.names(".FakeTrash") == ["a.txt"])
+    }
+
+    @Test func anItemContainingTheSourceIsNotReplaced() throws {
+        try tmp.file("pics/pics/one.jpg")
+        let inner = tmp.url.appendingPathComponent("pics/pics")
+        let plan = FileOperations.plan([inner], into: tmp.url, move: true)
+        #expect(plan.count == 1 && plan[0].conflict && !plan[0].canReplace)
+        let resolved = FileOperations.resolve(plan, choices: [0: .replace])
+        #expect(resolved.map(\.destination.lastPathComponent) == ["pics (2)"] && !resolved[0].replace)
+    }
+
+    @Test func folderCannotGoIntoItself() throws {
+        let sub = try tmp.dir("sub")
+        let deeper = try tmp.dir("sub/deeper")
+        let file = try tmp.file("b.txt")
+        #expect(FileOperations.folderContaining(sub, among: [file, sub]) == sub)
+        #expect(FileOperations.folderContaining(deeper, among: [sub]) == sub)
+        #expect(FileOperations.folderContaining(tmp.url, among: [sub, file]) == nil)
+    }
+
+    @Test(arguments: [false, true]) func progressCountsItemsAndBytes(move: Bool) throws {
+        try tmp.file("src/pics/one.jpg", String(repeating: "a", count: 1000))
+        try tmp.file("src/pics/deeper/two.jpg", String(repeating: "b", count: 500))
+        let c = try tmp.file("src/c.txt", String(repeating: "c", count: 250))
+        let dest = try tmp.dir("dest")
+        let job = TransferJob(FileOperations.plan([tmp.url.appendingPathComponent("src/pics"), c], into: dest, move: move),
+                              move: move)
+        job.alwaysCopy = true
+        let outcome = job.run()
+        #expect(outcome.error == nil && outcome.done.count == 2)
+        let p = job.progress
+        #expect(!p.preparing && p.totalItems == 2 && p.doneItems == 2)
+        #expect(p.totalBytes == 1750 && p.doneBytes == 1750 && p.fraction == 1)
+        #expect(tmp.names("dest") == ["c.txt", "pics"] && tmp.names("dest/pics/deeper") == ["two.jpg"])
+        #expect(tmp.exists("src/c.txt") == !move && tmp.exists("src/pics") == !move)
+    }
+
+    /// Copying data (not cloning, as to another volume): progress climbs within each file and
+    /// never runs ahead of the item.
+    @Test func progressWithinFiles() throws {
+        let mb = 1 << 20
+        try Data(count: 6 * mb).write(to: try tmp.file("src/big.bin"))
+        try Data(count: 3 * mb).write(to: try tmp.file("src/pics/one.bin"))
+        try Data(count: 3 * mb).write(to: try tmp.file("src/pics/two.bin"))
+        let dest = try tmp.dir("dest")
+        let sources = [tmp.url.appendingPathComponent("src/big.bin"), tmp.url.appendingPathComponent("src/pics")]
+        let job = TransferJob(FileOperations.plan(sources, into: dest, move: false), move: false)
+        job.clones = false
+        var reports: [Int64] = []
+        job.didCopyBytes = { reports.append($0) }
+        let outcome = job.run()
+        #expect(outcome.error == nil && job.progress.doneBytes == Int64(12 * mb))
+        #expect(reports == reports.sorted(), "progress went backwards: \(reports)")
+        #expect(reports.contains { $0 > 0 && $0 < Int64(6 * mb) }, "no progress inside big.bin: \(reports)")
+        #expect(reports.contains { $0 > Int64(6 * mb) && $0 < Int64(12 * mb) }, "no progress inside pics: \(reports)")
+        #expect(reports.allSatisfy { $0 <= Int64(12 * mb) })
+    }
+
+    @Test func cancellingInsideAFileRemovesThePartialCopy() throws {
+        try Data(count: 8 << 20).write(to: try tmp.file("src/big.bin"))
+        let dest = try tmp.dir("dest")
+        let job = TransferJob(FileOperations.plan([tmp.url.appendingPathComponent("src/big.bin")], into: dest, move: true),
+                              move: true)
+        job.clones = false
+        job.alwaysCopy = true
+        var reports = 0
+        job.didCopyBytes = { bytes in
+            reports += 1
+            if bytes > 0 { job.cancel() }
+        }
+        let outcome = job.run()
+        #expect(reports >= 1 && outcome.cancelled && outcome.done.isEmpty)
+        #expect(tmp.names("dest").isEmpty && tmp.exists("src/big.bin"))
+    }
+
+    @Test func movesWithinAVolumeAreRenames() throws {
+        try tmp.file("src/pics/one.jpg", "1")
+        let dest = try tmp.dir("dest")
+        let job = TransferJob(FileOperations.plan([tmp.url.appendingPathComponent("src/pics")], into: dest, move: true),
+                              move: true)
+        let outcome = job.run()
+        #expect(outcome.error == nil && job.progress.totalBytes == 0 && job.progress.fraction == 1)
+        #expect(tmp.names("dest/pics") == ["one.jpg"] && !tmp.exists("src/pics"))
+    }
+
+    @Test func cancellingBetweenItemsKeepsWhatIsDone() async throws {
+        let files = try (1...4).map { try tmp.file("src/f\($0).txt") }
+        let dest = try tmp.dir("dest")
+        let job = TransferJob(FileOperations.plan(files, into: dest, move: false), move: false)
+        job.delay = 0.5
+        let run = Task.detached { job.run() }
+        try await Task.sleep(for: .milliseconds(750))
+        job.cancel()
+        let outcome = await run.value
+        #expect(outcome.cancelled && outcome.error == nil)
+        #expect(outcome.done.map(\.destination.lastPathComponent) == ["f1.txt"])
+        #expect(tmp.names("dest") == ["f1.txt"])
+    }
+
+    @Test(arguments: [false, true]) func cancellingInsideAFolderRemovesThePartialCopy(move: Bool) throws {
+        for i in 1...6 { try tmp.file("src/pics/p\(i).jpg") }
+        let pics = tmp.url.appendingPathComponent("src/pics")
+        let dest = try tmp.dir("dest")
+        let job = TransferJob(FileOperations.plan([pics], into: dest, move: move), move: move)
+        job.alwaysCopy = true
+        var seen = 0
+        job.willCopyFile = { _ in
+            seen += 1
+            if seen == 3 { job.cancel() }
+        }
+        let outcome = job.run()
+        #expect(outcome.cancelled && outcome.done.isEmpty && outcome.error == nil)
+        #expect(tmp.names("dest").isEmpty, "partial copy left: \(tmp.names("dest"))")
+        #expect(tmp.names("src/pics").count == 6)
+    }
+
+    @Test func aFailedCopyLeavesNothingBehind() throws {
+        try tmp.file("src/pics/ok.jpg")
+        let locked = try tmp.file("src/pics/zz-locked.jpg")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path) }
+        let dest = try tmp.dir("dest")
+        let (done, error) = FileOperations.execute(
+            FileOperations.plan([tmp.url.appendingPathComponent("src/pics")], into: dest, move: false), move: false)
+        #expect(done.isEmpty)
+        let message = (error as NSError?)?.localizedDescription ?? ""
+        #expect(message.contains("“pics” couldn’t be copied") && message.contains("zz-locked.jpg"), "\(message)")
+        #expect(tmp.names("dest").isEmpty)
+    }
+
+    @Test func copyKeepsSymlinksAsLinks() throws {
+        try tmp.dir("src")
+        let link = tmp.url.appendingPathComponent("src/link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/etc")
+        let dest = try tmp.dir("dest")
+        let (_, error) = FileOperations.execute(FileOperations.plan([link], into: dest, move: false), move: false)
+        #expect(error == nil)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: dest.appendingPathComponent("link").path) == "/etc")
+    }
+
+    @Test func copyRefusesToOverwriteWhatAppearedMeanwhile() throws {
+        let a = try tmp.file("src/a.txt", "new")
+        let dest = try tmp.dir("dest")
+        let plan = FileOperations.plan([a], into: dest, move: false)
+        try tmp.file("dest/a.txt", "arrived meanwhile")
+        let (done, error) = FileOperations.execute(plan, move: false)
+        #expect(done.isEmpty && (error as NSError?)?.localizedDescription == "An item named “a.txt” already exists in “dest”.")
+        #expect(text("dest/a.txt") == "arrived meanwhile" && tmp.names("dest") == ["a.txt"])
     }
 
     @Test func pastingIntoSameFolderDuplicates() throws {
@@ -236,19 +475,19 @@ final class TempDir {
     @Test(arguments: [true, false]) func eachTransferIsItsOwnUndoStep(groupsByEvent: Bool) throws {
         let undo = UndoManager()
         undo.groupsByEvent = groupsByEvent
-        let a = try tmp.file("a.txt")
-        let dest = try tmp.dir("dest")
+        let dir = try tmp.dir("dir")
+        let a = try tmp.file("dir/a.txt")
         for _ in 0..<2 {
-            let (done, _) = FileOperations.execute(FileOperations.plan([a], into: dest, move: false), move: false)
+            let (done, _) = FileOperations.execute(FileOperations.plan([a], into: dir, move: false), move: false)
             FileOperations.registerUndo(for: done, move: false, undo: undo)
         }
-        #expect(tmp.names("dest") == ["a copy.txt", "a.txt"])
+        #expect(tmp.names("dir") == ["a copy 2.txt", "a copy.txt", "a.txt"])
         undo.undo()
-        #expect(tmp.names("dest") == ["a.txt"])
+        #expect(tmp.names("dir") == ["a copy.txt", "a.txt"])
         #expect(undo.canUndo)
         #expect(undo.groupsByEvent == groupsByEvent)
         undo.undo()
-        #expect(tmp.names("dest").isEmpty)
+        #expect(tmp.names("dir") == ["a.txt"])
     }
 
     @Test func newFolderURLIsADirectoryURL() throws {
@@ -319,4 +558,21 @@ final class TempDir {
     }
     @Test func nothingDragged() { #expect(op([], folder) == .none) }
     @Test func sourceForbidsEverything() { #expect(op([a], folder, copy: false, move: false) == .none) }
+}
+
+@Suite struct TransferRateTests {
+    @Test func speedAndTimeLeft() {
+        var rate = TransferRate(window: 3)
+        rate.add(0, at: 10)
+        #expect(rate.bytesPerSecond == nil)
+        rate.add(500, at: 10.5)
+        #expect(rate.bytesPerSecond == nil, "needs a second of samples")
+        rate.add(1000, at: 11)
+        #expect(rate.bytesPerSecond == 1000)
+        #expect(rate.secondsRemaining(for: 5000) == 5)
+        // Old samples fall out of the window: the speed follows the recent pace.
+        rate.add(1000, at: 14)
+        rate.add(1000, at: 15)
+        #expect(rate.bytesPerSecond == 0 && rate.secondsRemaining(for: 10) == nil)
+    }
 }

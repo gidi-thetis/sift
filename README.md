@@ -46,6 +46,22 @@ invoice                   no wildcards → “contains”
 Regex mode uses ICU regular expressions, matched anywhere in the name (`^IMG_\d{4}\.(jpe?g|heic)$`).
 A pattern containing `/` is matched against the path relative to the current folder.
 
+## Copying and moving
+
+- **Progress window.** Copies and moves (⌘V, ⌥⌘V, drag & drop) run in the background. If one takes
+  more than a moment, a small window shows the item being copied, how many items and bytes are done,
+  the speed and the time remaining. It doesn't take the keyboard, so you can keep browsing.
+  **Cancel** (or closing the window) stops after removing the half-copied item. What was already
+  copied stays, and ⌘Z undoes it.
+- **Name already taken.** When an item with the same name exists in the destination, Sift asks:
+  **Keep Both** (the default; the new item is named `name (2).ext`, `name (3).ext`, …),
+  **Replace** (the old item goes to the Trash, so ⌘Z brings it back), **Skip**, or **Stop** (Esc)
+  to cancel the whole transfer. With several clashes, **Apply to all** answers them all at once.
+  Pasting into the same folder still makes `name copy.ext` without asking.
+- Copies clone files on APFS (instant, no extra space). Items are copied under a hidden temporary
+  name and renamed into place when complete, so a cancelled or failed copy never leaves a broken
+  file under the real name.
+
 ## Keyboard
 
 | Key | Action |
@@ -83,6 +99,7 @@ scripts/ui_tests.sh rename    # only the UI tests whose name contains "rename"
 The UI tests (`Sources/Sift/UITests.swift`) drive the app with key presses, clicks, simulated drops
 and popover checkboxes, then check the window and the disk. They cover:
 - rename (F2), new folder, Trash, copy/paste and move-here, each with undo
+- name conflicts (Keep Both, Replace, Skip, Stop, Apply to all) and the progress window with Cancel
 - drag & drop onto list rows, thumbnails and the sidebar
 - the column header ▾ popovers and their checkboxes, filter chips, sorting by header click
 - the filter box, the sidebar (including the Trash), the address bar, history and the folder watcher
@@ -99,10 +116,12 @@ until you click its window.
 ```
 Sources/SiftCore/   model & logic (no UI): FileItem/loader, NameMatcher (glob/regex),
                     FilterState/FilterSnapshot/Facets, sorting, GridNavigator, BrowserModel,
-                    FileOperations (rename/trash/copy/move + undo) and DropPolicy
+                    FileOperations (rename/trash + undo), Transfers (copy/move plans, conflicts,
+                    TransferJob with progress and cancel) and DropPolicy
 Sources/Sift/       AppKit UI: window/menus (App.swift), BrowserViewController (coordinator),
                     ListViewController (details + filter headers), GridViewController (thumbnails),
                     FilterPanel.swift (SwiftUI filter popovers), Bars, Sidebar, PreviewPane, FileOps,
+                    TransferUI (conflict sheets, progress window),
                     UITests.swift (end-to-end runner, `--ui-tests DIR`)
 Tests/SiftCoreTests/
 ```

@@ -117,10 +117,16 @@ final class UITestRunner {
             ("⌫ (delete key) trashes; ⌘Z restores", trashWithDeleteKey),
             ("fn⌫ trashes several items; selection moves back at the end", trashSeveral),
             ("⌫ and ⌘⌫ in the search field edit text and do not trash", noTrashWhileTyping),
-            ("copy, paste into another folder, paste again duplicates, undo", copyPaste),
+            ("copy, paste into another folder, paste again asks, Keep Both, undo", copyPaste),
             ("⌥⌘V moves items here; undo moves them back", moveHere),
             ("⌥⌘V into the folder they are already in does nothing", moveIntoSameFolder),
             ("Paste is disabled without files on the clipboard", pasteNeedsFiles),
+            ("pasting onto a taken name asks; Return keeps both as “name (2)”; undo", conflictKeepBoth),
+            ("Replace sends the old item to the Trash; undo brings it back (copy and move)", conflictReplace),
+            ("conflicts: Apply to all + Skip, Esc stops, one by one otherwise", conflictSkipStopApplyAll),
+            ("a folder can't be pasted into itself", pasteIntoItself),
+            ("copying shows a progress window; clicking Cancel keeps what's done", progressAndCancel),
+            ("moving shows progress; closing its window cancels; undo moves back", progressMoveClose),
             ("drag & drop in the details list", dropOnList),
             ("drag & drop on a thumbnail and on the sidebar", dropOnGridAndSidebar),
             ("header ▾ opens the filter popover under its column; title click sorts", headerClicks),
@@ -198,6 +204,9 @@ final class UITestRunner {
         for w in NSApp.windows {
             if let sheet = w.attachedSheet { w.endSheet(sheet) }
         }
+        TransferJob.delayPerItem = 0
+        for transfer in TransferController.active { transfer.cancel(nil) }
+        try await waitFor("transfers to stop") { TransferController.active.isEmpty }
         browser.filterPopover?.close()
         if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
             panel.orderOut(nil)
@@ -374,6 +383,11 @@ final class UITestRunner {
         var out = (view as? NSTextField).map { [$0.stringValue] } ?? []
         for sub in view.subviews { out += texts(in: sub) }
         return out
+    }
+
+    private func buttonTitles(in window: NSWindow?) -> [String] {
+        func buttons(_ v: NSView) -> [NSButton] { ((v as? NSButton).map { [$0] } ?? []) + v.subviews.flatMap(buttons) }
+        return window?.contentView.map(buttons)?.map(\.title) ?? []
     }
 
     private func clickButton(_ title: String, in sheet: NSWindow?) throws {
@@ -588,13 +602,14 @@ final class UITestRunner {
         try await waitFor("pasted copy") { self.exists("sub/data.json") }
         try await waitFor("pasted file selected") { self.selected() == ["data.json"] }
         try await press("cmd+v")
-        try await waitFor("second paste gets a new name") { self.exists("sub/data copy.json") }
-        try await waitFor("second copy selected") { self.selected() == ["data copy.json"] }
+        try clickButton("Keep Both", in: try await conflictSheet("data.json"))
+        try await waitFor("second paste gets a numbered name") { self.exists("sub/data (2).json") }
+        try await waitFor("second copy selected") { self.selected() == ["data (2).json"] }
         try await press("cmd+z")
-        try await waitFor("undo removes the copy") { !self.exists("sub/data copy.json") }
+        try await waitFor("undo removes the copy") { !self.exists("sub/data (2).json") }
         try check(exists("sub/data.json") && exists("data.json"),
                   "other files touched: sub \(listing("sub")) root has data.json \(exists("data.json")) trash \(trashed())")
-        try check(trashed() == ["data copy.json"], "trash holds \(trashed())")
+        try check(trashed() == ["data (2).json"], "trash holds \(trashed())")
     }
 
     private func moveHere() async throws {
@@ -634,6 +649,194 @@ final class UITestRunner {
         select("b.txt")
         try await press("cmd+c")
         try check(browser.validateMenuItem(paste!), "Paste disabled after copying a file")
+    }
+
+    // MARK: Copy / move: conflicts and progress
+
+    private func write(_ path: String, _ text: String) throws { try Data(text.utf8).write(to: url(path)) }
+    private func text(_ path: String) -> String? { try? String(contentsOf: url(path), encoding: .utf8) }
+    private var progressWindowShown: Bool {
+        NSApp.windows.contains { $0 is NSPanel && ["Copying", "Moving"].contains($0.title) && $0.isVisible }
+    }
+
+    /// With SIFT_SNAPSHOTS=DIR, saves what a window shows as DIR/name.png, to look at the layout.
+    private func snapshot(_ w: NSWindow?, _ name: String) {
+        guard let dir = ProcessInfo.processInfo.environment["SIFT_SNAPSHOTS"], let view = w?.contentView,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
+    }
+
+    /// Waits for the conflict sheet about `name` (the next one opens after the last one closes).
+    private func conflictSheet(_ name: String) async throws -> NSWindow {
+        try await waitFor("conflict sheet for \(name)") {
+            guard let sheet = self.window.attachedSheet else { return false }
+            return self.texts(in: sheet.contentView).joined(separator: " ").contains("“\(name)” already exists")
+        }
+        try await pause(0.15)
+        return window.attachedSheet!
+    }
+
+    private func copyToClipboard(_ names: String...) {
+        FileOps.pasteboard.clearContents()
+        FileOps.pasteboard.writeObjects(names.map { url($0) as NSURL })
+    }
+
+    private func conflictKeepBoth() async throws {
+        try write("dest/b.txt", "old bee")
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-86_400)],
+                                              ofItemAtPath: url("dest/b.txt").path)
+        select("b.txt")
+        try await press("cmd+c")
+        try await enter("dest")
+        try await press("cmd+v")
+        let sheet = try await conflictSheet("b.txt")
+        let shown = texts(in: sheet.contentView).joined(separator: " ")
+        try check(shown.contains("already exists in “dest”") && shown.contains("In “dest”: 7 bytes · ")
+                  && shown.contains("Copying: 3 bytes · ") && shown.contains("· newer"), "sheet text: \(shown)")
+        snapshot(sheet, "conflict")
+        let buttons = buttonTitles(in: sheet)
+        try check(["Keep Both", "Replace", "Skip", "Stop"].allSatisfy(buttons.contains), "buttons: \(buttons)")
+        try check(!buttons.contains { $0.hasPrefix("Apply to all") }, "Apply to all offered for a single conflict")
+        try await press("return") // the default button
+        try await waitFor("numbered copy") { self.exists("dest/b (2).txt") }
+        try await waitFor("copy selected") { self.selected() == ["b (2).txt"] }
+        try check(text("dest/b.txt") == "old bee" && text("dest/b (2).txt") == "bee", "contents mixed up")
+        try check(!progressWindowShown, "a progress window flashed up for a tiny copy")
+        try await press("cmd+z")
+        try await waitFor("undo removes the copy") { !self.exists("dest/b (2).txt") }
+        try check(text("dest/b.txt") == "old bee" && listing("dest") == ["b.txt"], "dest: \(listing("dest"))")
+    }
+
+    private func conflictReplace() async throws {
+        try write("dest/b.txt", "old bee")
+        try write("dest/c.txt", "old sea")
+        select("b.txt")
+        try await press("cmd+c")
+        try await enter("dest")
+        try await press("cmd+v")
+        try clickButton("Replace", in: try await conflictSheet("b.txt"))
+        try await waitFor("replaced") { self.text("dest/b.txt") == "bee" }
+        try check(exists("b.txt"), "copying removed the original")
+        try check(trashed() == ["b.txt"] && (try? String(contentsOf: trash.appendingPathComponent("b.txt"), encoding: .utf8)) == "old bee",
+                  "old item not in the Trash: \(trashed())")
+        try await press("cmd+z")
+        try await waitFor("undo restores the old item") { self.text("dest/b.txt") == "old bee" }
+        try check(listing("dest") == ["b.txt", "c.txt"], "dest after undo: \(listing("dest"))")
+
+        copyToClipboard("c.txt")
+        try await press("cmd+alt+v")
+        let sheet = try await conflictSheet("c.txt")
+        try check(texts(in: sheet.contentView).joined(separator: " ").contains("Moving: 3 bytes"), "move sheet text")
+        try clickButton("Replace", in: sheet)
+        try await waitFor("moved over the old one") { self.text("dest/c.txt") == "sea" && !self.exists("c.txt") }
+        try await press("cmd+z")
+        try await waitFor("undo moves it back and restores the old one") {
+            self.text("c.txt") == "sea" && self.text("dest/c.txt") == "old sea"
+        }
+    }
+
+    private func conflictSkipStopApplyAll() async throws {
+        try write("dest/b.txt", "old bee")
+        try write("dest/c.txt", "old sea")
+        select("b.txt", "c.txt", "notes.txt")
+        try await press("cmd+c")
+        try await enter("dest")
+        try await press("cmd+v")
+        var sheet = try await conflictSheet("b.txt")
+        try clickButton("Apply to all 2 conflicts", in: sheet)
+        try clickButton("Skip", in: sheet)
+        try await waitFor("the free name is copied") { self.exists("dest/notes.txt") }
+        try check(listing("dest") == ["b.txt", "c.txt", "notes.txt"] && text("dest/b.txt") == "old bee"
+                  && text("dest/c.txt") == "old sea", "dest: \(listing("dest"))")
+        try check(window.attachedSheet == nil, "asked again after Apply to all")
+
+        // Now all three are taken. Esc (Stop) on the first question cancels everything.
+        try await press("cmd+v")
+        sheet = try await conflictSheet("b.txt")
+        snapshot(sheet, "conflict-apply-all")
+        try check(buttonTitles(in: sheet).contains("Apply to all 3 conflicts"), "buttons: \(buttonTitles(in: sheet))")
+        try await press("escape")
+        try await waitFor("sheet closed") { self.window.attachedSheet == nil }
+        try await pause(0.5)
+        try check(listing("dest") == ["b.txt", "c.txt", "notes.txt"], "Stop changed dest: \(listing("dest"))")
+
+        // One question per item otherwise.
+        try await press("cmd+v")
+        try clickButton("Skip", in: try await conflictSheet("b.txt"))
+        try clickButton("Keep Both", in: try await conflictSheet("c.txt"))
+        try clickButton("Replace", in: try await conflictSheet("notes.txt"))
+        try await waitFor("c kept twice") { self.exists("dest/c (2).txt") }
+        try await waitFor("notes replaced") { self.trashed() == ["notes.txt"] }
+        try check(listing("dest") == ["b.txt", "c (2).txt", "c.txt", "notes.txt"], "dest: \(listing("dest"))")
+    }
+
+    private func pasteIntoItself() async throws {
+        select("sub")
+        try await press("cmd+c")
+        try await enter("sub")
+        try await press("cmd+v")
+        let sheet = try await waitForSheet()
+        let message = texts(in: sheet.contentView).joined(separator: " ")
+        try check(message.contains("“sub” can’t be copied into itself."), "message: \(message)")
+        try clickButton("OK", in: sheet)
+        try await waitFor("error dismissed") { self.window.attachedSheet == nil }
+        try check(listing("sub") == ["code.swift", "deeper"], "sub changed: \(listing("sub"))")
+    }
+
+    private func progressAndCancel() async throws {
+        TransferJob.delayPerItem = 0.5
+        defer { TransferJob.delayPerItem = 0 }
+        select("a.jpg", "b.txt", "c.txt", "data.json", "notes.txt")
+        try await press("cmd+c")
+        try await enter("dest")
+        try await press("cmd+v")
+        try await waitFor("progress window") { TransferController.active.first?.panel?.isVisible == true }
+        let transfer = TransferController.active[0]
+        try check(transfer.panel?.title == "Copying", "title \(transfer.panel?.title ?? "")")
+        try check(transfer.heading.stringValue == "Copying 5 items to “dest”", "heading: \(transfer.heading.stringValue)")
+        try check(transfer.detail.stringValue == "from “fixture”", "detail: \(transfer.detail.stringValue)")
+        try check(NSApp.keyWindow === window, "the progress window took keyboard focus")
+        try await waitFor("an item done") { transfer.countLabel.stringValue.hasPrefix("1 of 5 items done") }
+        try check(transfer.countLabel.stringValue.contains(" of ") && transfer.bar.doubleValue > 0,
+                  "count: \(transfer.countLabel.stringValue) bar: \(transfer.bar.doubleValue)")
+        try check(["b.txt", "c.txt"].contains(transfer.itemLabel.stringValue), "item: \(transfer.itemLabel.stringValue)")
+        snapshot(transfer.panel, "progress-copy")
+
+        let cancel = transfer.cancelButton
+        await click(cancel, at: NSPoint(x: cancel.bounds.midX, y: cancel.bounds.midY))
+        try await waitFor("transfer stopped") { TransferController.active.isEmpty }
+        try check(!progressWindowShown, "progress window still open")
+        let copied = listing("dest")
+        try check((1...2).contains(copied.count) && copied.allSatisfy { ["a.jpg", "b.txt"].contains($0) },
+                  "copied before Cancel: \(copied)")
+        try await waitFor("what was copied is selected") { self.selected() == copied }
+        try check(window.attachedSheet == nil, "Cancel showed an error")
+        try await press("cmd+z")
+        try await waitFor("undo removes the copies") { self.listing("dest").isEmpty }
+    }
+
+    private func progressMoveClose() async throws {
+        TransferJob.delayPerItem = 0.5
+        defer { TransferJob.delayPerItem = 0 }
+        let names = ["a.jpg", "b.txt", "c.txt"]
+        copyToClipboard("a.jpg", "b.txt", "c.txt")
+        try await enter("dest")
+        try await press("cmd+alt+v")
+        try await waitFor("progress window") { TransferController.active.first?.panel?.isVisible == true }
+        let transfer = TransferController.active[0]
+        try check(transfer.panel?.title == "Moving" && transfer.heading.stringValue == "Moving 3 items to “dest”",
+                  "heading: \(transfer.heading.stringValue)")
+        try await waitFor("an item moved") { !self.listing("dest").isEmpty }
+        transfer.panel?.standardWindowButton(.closeButton)?.performClick(nil)
+        try await waitFor("transfer stopped") { TransferController.active.isEmpty }
+        let moved = listing("dest")
+        try check((1...2).contains(moved.count), "moved before closing: \(moved)")
+        for name in names {
+            try check(exists(name) != exists("dest/\(name)"), "\(name) is in both places or neither")
+        }
+        try await press("cmd+z")
+        try await waitFor("undo moves them back") { self.listing("dest").isEmpty && names.allSatisfy { self.exists($0) } }
     }
 
     // MARK: Drag & drop

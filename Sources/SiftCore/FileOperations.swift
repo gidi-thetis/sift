@@ -3,8 +3,8 @@ import Foundation
 /// File system operations (UI-free, so they can be unit tested). Undo/redo is registered on the
 /// given UndoManager; call from the main thread except for `execute`, which may run anywhere.
 public enum FileOperations {
-    private final class UndoTarget: NSObject {}
-    private static let undoTarget = UndoTarget()
+    final class UndoTarget: NSObject {}
+    static let undoTarget = UndoTarget()
 
     /// Called when an undo/redo step fails (e.g. the trashed file was emptied from the Trash).
     nonisolated(unsafe) public static var onUndoError: ((Error) -> Void)?
@@ -24,10 +24,12 @@ public enum FileOperations {
 
     // MARK: Naming
 
-    /// "name copy.ext", "name copy 2.ext", … — the first name not on disk and not in `reserved`.
+    /// "name copy.ext", "name copy 2.ext", … — the first name not on disk and not in `reserved`
+    /// (paths, compared ignoring case like the usual case-insensitive volumes).
     public static func uniqueDestination(for name: String, in dir: URL, suffix: String = " copy",
                                          reserved: Set<String> = []) -> URL {
-        func taken(_ url: URL) -> Bool { exists(url) || reserved.contains(url.path) }
+        let reserved = Set(reserved.map { $0.lowercased() })
+        func taken(_ url: URL) -> Bool { exists(url) || reserved.contains(url.path.lowercased()) }
         let first = dir.appendingPathComponent(name)
         if !taken(first) { return first }
         let base = (name as NSString).deletingPathExtension
@@ -38,6 +40,26 @@ public enum FileOperations {
             let candidate = dir.appendingPathComponent(ext.isEmpty ? stem : "\(stem).\(ext)")
             if !taken(candidate) { return candidate }
             i += 1
+        }
+    }
+
+    /// "name (2).ext", "name (3).ext", … — Explorer's "keep both" names: the first not on disk and
+    /// not in `reserved`. "name (2).ext" counts on from 3. Plain folders keep dots in their names.
+    public static func numberedDestination(for name: String, in dir: URL, reserved: Set<String> = [],
+                                           keepsExtension: Bool = true) -> URL {
+        let reserved = Set(reserved.map { $0.lowercased() })
+        let ext = keepsExtension ? (name as NSString).pathExtension : ""
+        var stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
+        var n = 2
+        if let match = stem.range(of: #" \(\d+\)$"#, options: .regularExpression),
+           let current = Int(stem[match].dropFirst(2).dropLast()) {
+            stem = String(stem[..<match.lowerBound])
+            n = current + 1
+        }
+        while true {
+            let candidate = dir.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
+            if !exists(candidate) && !reserved.contains(candidate.path.lowercased()) { return candidate }
+            n += 1
         }
     }
 
@@ -54,7 +76,7 @@ public enum FileOperations {
     // MARK: Undoable operations
 
     /// Registers an undo that moves `from` back to `to`, and a redo that reverses it again.
-    private static func registerMove(from: URL, to: URL, undo: UndoManager?, name: String) {
+    static func registerMove(from: URL, to: URL, undo: UndoManager?, name: String) {
         guard let undo else { return }
         undo.registerUndo(withTarget: undoTarget) { _ in
             do {
@@ -123,73 +145,6 @@ public enum FileOperations {
         }
         undo?.setActionName("New Folder")
         return url
-    }
-
-    // MARK: Copy / move
-
-    public struct Transfer: Equatable, Sendable {
-        public let source: URL
-        public let destination: URL
-    }
-
-    /// Destinations for copying/moving `urls` into `dir`. Clashing names get " copy" suffixes;
-    /// moving an item into the folder it is already in is dropped (nothing to do).
-    public static func plan(_ urls: [URL], into dir: URL, move: Bool) -> [Transfer] {
-        var plan: [Transfer] = []
-        var reserved = Set<String>()
-        let target = canonicalPath(dir)
-        for src in urls {
-            if move && canonicalPath(src.deletingLastPathComponent()) == target { continue }
-            let dest = uniqueDestination(for: src.lastPathComponent, in: dir, reserved: reserved)
-            reserved.insert(dest.path)
-            plan.append(Transfer(source: src, destination: dest))
-        }
-        return plan
-    }
-
-    /// Performs a plan (safe on a background queue). Stops at the first error.
-    public static func execute(_ plan: [Transfer], move: Bool) -> (done: [Transfer], error: Error?) {
-        var done: [Transfer] = []
-        for step in plan {
-            do {
-                if move {
-                    try FileManager.default.moveItem(at: step.source, to: step.destination)
-                } else {
-                    try FileManager.default.copyItem(at: step.source, to: step.destination)
-                }
-                done.append(step)
-            } catch {
-                return (done, error)
-            }
-        }
-        return (done, nil)
-    }
-
-    /// Undo for a finished transfer: copies go to the Trash, moved items go back where they were.
-    public static func registerUndo(for done: [Transfer], move: Bool, undo: UndoManager?) {
-        guard let undo, !done.isEmpty else { return }
-        // Transfers finish asynchronously, outside the event that started them. Left to grouping
-        // by event, the step would stay open until the next event and could swallow the next paste;
-        // so make it a top-level group of its own.
-        let groupsByEvent = undo.groupsByEvent
-        if undo.groupingLevel == 0 { undo.groupsByEvent = false }
-        defer { undo.groupsByEvent = groupsByEvent }
-        undo.beginUndoGrouping()
-        if move {
-            for step in done {
-                registerMove(from: step.destination, to: step.source, undo: undo, name: "Move")
-            }
-        } else {
-            undo.registerUndo(withTarget: undoTarget) { _ in
-                do {
-                    try trash(done.map(\.destination), undo: nil)
-                } catch {
-                    onUndoError?(error)
-                }
-            }
-        }
-        undo.setActionName(move ? "Move" : "Copy")
-        undo.endUndoGrouping()
     }
 
     public static func sameVolume(_ a: URL, _ b: URL) -> Bool {

@@ -830,7 +830,7 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
             NSSound.beep()
             return
         }
-        FileOps.transfer(urls, to: model.location, move: move, undo: view.window?.undoManager) { [weak self] done, error in
+        FileOps.transfer(urls, to: model.location, move: move, window: view.window, undo: view.window?.undoManager) { [weak self] done, error in
             guard let self else { return }
             if let error { FileOps.present(error, in: self.view.window) }
             self.model.reload(selecting: done)
@@ -889,7 +889,7 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
         let op = dropDecision(for: info, into: folder)
         guard op != .none else { return false }
         let urls = FileOps.fileURLs(from: info.draggingPasteboard)
-        FileOps.transfer(urls, to: folder, move: op == .move, undo: view.window?.undoManager) { [weak self] done, error in
+        FileOps.transfer(urls, to: folder, move: op == .move, window: view.window, undo: view.window?.undoManager) { [weak self] done, error in
             guard let self else { return }
             if let error { FileOps.present(error, in: self.view.window) }
             let here = folder.standardizedFileURL == self.model.location
