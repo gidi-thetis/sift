@@ -52,6 +52,7 @@ A pattern containing `/` is matched against the path relative to the current fol
 |---|---|
 | Arrows | Move. In thumbnails, ←/→ continue onto the next/previous row |
 | Shift + arrows, Home, End, PgUp/PgDn | Extend selection / jump |
+| Shift-click / ⌘-click / ⌘⇧-click | Select a range (in thumbnails it runs across rows) / add or remove one / add a range |
 | Type letters | Jump to name (repeat a letter to cycle) |
 | Return, ⌘↓, double-click | Open (folders open in place) |
 | Space, ⌘Y | Quick Look — arrows keep moving through the folder in display order |
@@ -85,7 +86,8 @@ and popover checkboxes, then check the window and the disk. They cover:
 - drag & drop onto list rows, thumbnails and the sidebar
 - the column header ▾ popovers and their checkboxes, filter chips, sorting by header click
 - the filter box, the sidebar (including the Trash), the address bar, history and the folder watcher
-- hidden files, subfolders mode, view switching, thumbnail row wrapping, Quick Look, tabs
+- hidden files, subfolders mode, view switching, thumbnail row wrapping and Shift-click ranges,
+  Quick Look, new windows and tabs
 
 They run in a temporary folder with a stand-in Trash, a private clipboard and a separate defaults
 domain, so your files, Trash, clipboard and settings are not touched. Keyboard shortcuts need Sift to

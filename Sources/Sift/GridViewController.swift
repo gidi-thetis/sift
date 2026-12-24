@@ -107,10 +107,28 @@ final class FileCollectionView: NSCollectionView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        super.mouseDown(with: event)
-        if event.clickCount == 2,
-           let ip = indexPathForItem(at: convert(event.locationInWindow, from: nil)) {
+        let ip = indexPathForItem(at: convert(event.locationInWindow, from: nil))
+        let mods = cleanModifiers(event)
+        // Shift-click selects the range from the last clicked item (NSCollectionView would toggle one item).
+        if event.clickCount == 1, mods.contains(.shift), let ip,
+           controller?.extendSelection(to: ip.item, adding: mods.contains(.command)) == true {
+            window?.makeFirstResponder(self)
+            return
+        }
+        let wasSelected = ip.map { selectionIndexPaths.contains($0) } ?? false
+        let groupSelected = selectionIndexPaths.count > 1
+        controller?.dragStarted = false
+        super.mouseDown(with: event) // returns on mouse-up (or once a drag has begun)
+        guard let ip else { return }
+        if event.clickCount == 2 {
             controller?.doubleClicked(ip.item)
+        } else if !mods.contains(.shift) {
+            // Clicking one item of a multiple selection selects just it on release, unless the
+            // group was dragged (Finder/Explorer behaviour; NSCollectionView keeps the group).
+            if mods.isEmpty && wasSelected && groupSelected && controller?.dragStarted == false {
+                controller?.selectOnly(ip.item)
+            }
+            controller?.clicked(ip.item)
         }
     }
 
@@ -352,6 +370,44 @@ final class GridViewController: NSViewController, ContentPane, NSCollectionViewD
 
     // MARK: Mouse
 
+    /// Shift-click: select everything from the anchor (the last plain or ⌘-clicked item) to `index`,
+    /// in display order, so ranges continue across rows. ⌘⇧-click adds the range to the selection.
+    /// Returns false when there's nothing to extend from (the click then selects just that item).
+    func extendSelection(to index: Int, adding: Bool) -> Bool {
+        guard index < items.count,
+              let from = anchor ?? cursor ?? collectionView.selectionIndexPaths.map(\.item).min(),
+              from < items.count else { return false }
+        var indexes = Set(min(from, index)...max(from, index))
+        if adding { indexes.formUnion(collectionView.selectionIndexPaths.map(\.item)) }
+        collectionView.selectionIndexPaths = Set(indexes.map { IndexPath(item: $0, section: 0) })
+        cursor = index
+        anchor = from
+        host?.selectionChanged()
+        return true
+    }
+
+    /// A plain or ⌘-click: the clicked item becomes the cursor and the anchor for Shift-click and
+    /// Shift-arrows, also when it was already selected (NSCollectionView doesn't report that).
+    func selectOnly(_ index: Int) {
+        guard index < items.count else { return }
+        collectionView.selectionIndexPaths = [IndexPath(item: index, section: 0)]
+        host?.selectionChanged()
+    }
+
+    /// Set when a drag of items begins (so a click on a selected group doesn't collapse it).
+    var dragStarted = false
+
+    func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession,
+                        willBeginAt screenPoint: NSPoint, forItemsAt indexPaths: Set<IndexPath>) {
+        dragStarted = true
+    }
+
+    func clicked(_ index: Int) {
+        guard index < items.count else { return }
+        cursor = index
+        anchor = index
+    }
+
     func doubleClicked(_ index: Int) {
         guard index < items.count else { return }
         host?.openSelection(nil)
@@ -391,7 +447,7 @@ final class GridViewController: NSViewController, ContentPane, NSCollectionViewD
         let clicked = indexPaths.map(\.item).max()
         cursor = clicked
         let shift = NSApp.currentEvent.map { cleanModifiers($0).contains(.shift) } ?? false
-        if !shift { anchor = clicked }
+        if !shift || anchor == nil { anchor = clicked }
         host?.selectionChanged()
     }
 

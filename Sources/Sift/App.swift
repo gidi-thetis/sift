@@ -68,7 +68,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @discardableResult
     func openWindow(at url: URL) -> BrowserWindowController {
         let wc = makeController(at: url)
+        // A separate window, whatever the system "prefer tabs" setting says (⌘T is for tabs).
+        // Afterwards it may take part in tabbing again (⌘T, Window → Merge All Windows).
+        wc.window?.tabbingMode = .disallowed
         wc.showWindow(nil)
+        wc.window?.tabbingMode = .automatic
         return wc
     }
 
@@ -125,7 +129,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.contentViewController = browser
-        window.tabbingMode = .preferred
+        window.tabbingMode = .automatic
         window.tabbingIdentifier = "SiftBrowser"
         window.minSize = NSSize(width: 760, height: 420)
         window.title = FileManager.default.displayName(atPath: location.path)

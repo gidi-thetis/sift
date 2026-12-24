@@ -138,6 +138,8 @@ final class UITestRunner {
             ("Space opens Quick Look, ↓ follows, Space closes", quickLook),
             ("context menu: Show Only / Hide extension", contextMenu),
             ("⌘T opens a tab in the same folder", newTab),
+            ("⌘N opens a separate window, not a tab", newWindow),
+            ("thumbnails: Shift-click selects a range across rows; ⌘-click adds", gridShiftClick),
             ("⇧⌘F and ⇧⌘P open the filters panel and toggle the preview pane", filtersAndPreview),
             ("no two menu items share a shortcut", uniqueShortcuts),
             ("Trash: ⇧⌘T and the sidebar show it; items there can't be trashed again", trashPlace),
@@ -387,17 +389,20 @@ final class UITestRunner {
         tv.insertText(text, replacementRange: tv.selectedRange())
     }
 
-    /// Clicks at a point of a view: queues the mouse-up first so tracking loops end.
-    private func click(_ view: NSView, at point: NSPoint, clickCount: Int = 1) {
+    /// Clicks at a point of a view: queues mouse-down and mouse-up like real clicks, so tracking
+    /// loops see the mouse-up and NSApp.currentEvent is the click while it's handled.
+    private func click(_ view: NSView, at point: NSPoint, clickCount: Int = 1,
+                       modifiers: NSEvent.ModifierFlags = []) async {
+        if !NSApp.isActive { await becomeActive() }
         guard let w = view.window else { return }
         let p = view.convert(point, to: nil)
         func event(_ type: NSEvent.EventType) -> NSEvent {
-            NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            NSEvent.mouseEvent(with: type, location: p, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
                                windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: clickCount,
                                pressure: type == .leftMouseUp ? 0 : 1)!
         }
+        NSApp.postEvent(event(.leftMouseDown), atStart: false)
         NSApp.postEvent(event(.leftMouseUp), atStart: false)
-        NSApp.sendEvent(event(.leftMouseDown))
     }
 
     private func perform(_ item: NSMenuItem?) throws {
@@ -420,7 +425,7 @@ final class UITestRunner {
 
     private func clickHeaderChevron(_ column: String) async throws {
         let glyph = FilterHeaderCell.glyphRect(in: headerRect(column))
-        click(browser.listVC.headerView, at: NSPoint(x: glyph.midX, y: glyph.midY))
+        await click(browser.listVC.headerView, at: NSPoint(x: glyph.midX, y: glyph.midY))
         try await waitFor("filter popover") { self.browser.isShowingFilterPopover }
         try await pause(0.4)
     }
@@ -718,12 +723,12 @@ final class UITestRunner {
         try await waitFor("popover closed") { !self.browser.isShowingFilterPopover }
 
         let size = headerRect("size")
-        click(header, at: NSPoint(x: size.minX + 12, y: size.midY))
+        await click(header, at: NSPoint(x: size.minX + 12, y: size.midY))
         try await waitFor("sort by size") { self.model.sort.key == .size }
         try check(!browser.isShowingFilterPopover, "title click opened the filter")
         let ascending = model.sort.ascending
         try await pause(0.3)
-        click(header, at: NSPoint(x: size.minX + 12, y: size.midY))
+        await click(header, at: NSPoint(x: size.minX + 12, y: size.midY))
         try await waitFor("sort direction flips") { self.model.sort.ascending != ascending }
         let files = model.visibleItems.filter { !$0.isDirectory }.compactMap(\.size)
         try check(files == files.sorted(by: model.sort.ascending ? (<) : (>)), "not sorted by size: \(files)")
@@ -1106,6 +1111,63 @@ final class UITestRunner {
         }
         try check(clashes.isEmpty, "clashes: \(clashes)")
         try check(seen.count > 40, "only \(seen.count) shortcuts found")
+    }
+
+    private func newWindow() async throws {
+        try await press("cmd+n")
+        try await waitFor("a second window") {
+            NSApp.windows.contains { $0 !== self.window && $0.isVisible && $0.windowController is BrowserWindowController }
+        }
+        let other = NSApp.windows.first { $0 !== window && $0.isVisible && $0.windowController is BrowserWindowController }!
+        try check((window.tabbedWindows?.count ?? 1) == 1, "the new window joined the tab bar (\(window.tabbedWindows?.count ?? 0) tabs)")
+        try check((other.tabbedWindows?.count ?? 1) == 1, "the new window has tabs")
+        try check(other.frame.origin != window.frame.origin, "the new window sits exactly on top of the old one")
+        try check((other.windowController as? BrowserWindowController)?.browser.model.location == model.location,
+                  "new window opened elsewhere")
+        // It can still take tabs.
+        try await press("cmd+t")
+        try await waitFor("a tab in the new window") { (other.tabbedWindows?.count ?? 1) == 2 }
+        for w in other.tabbedWindows ?? [other] { w.close() }
+        window.makeKeyAndOrderFront(nil)
+        try await waitFor("back to one window") {
+            !NSApp.windows.contains { $0 !== self.window && $0.isVisible && $0.windowController is BrowserWindowController }
+        }
+    }
+
+    private func gridShiftClick() async throws {
+        try await press("cmd+1")
+        try await pause(0.3)
+        let grid = browser.gridVC
+        let cv = grid.collectionView
+        let columns = grid.columnsCount()
+        try check(columns < 8, "need several rows; \(columns) columns")
+        func clickItem(_ i: Int, _ mods: NSEvent.ModifierFlags = []) async throws {
+            let f = cv.frameForItem(at: i)
+            await click(cv, at: NSPoint(x: f.midX, y: f.midY), modifiers: mods)
+            try await pause(0.25)
+        }
+        func indexes() -> [Int] { cv.selectionIndexPaths.map(\.item).sorted() }
+
+        try await clickItem(7, .shift)
+        try check(indexes() == [7], "Shift-click with nothing selected: \(indexes())")
+        try await clickItem(1)
+        try check(indexes() == [1], "plain click: \(indexes())")
+        try await clickItem(8, .shift)
+        try check(indexes() == Array(1...8), "Shift-click range across rows: \(indexes())")
+        try await clickItem(3, .shift)
+        try check(indexes() == Array(1...3), "Shift-click again re-ranges from the same anchor: \(indexes())")
+        try await clickItem(6, .command)
+        try check(indexes() == [1, 2, 3, 6], "⌘-click adds: \(indexes())")
+        try await clickItem(8, .shift)
+        try check(indexes() == [6, 7, 8], "Shift-click from the ⌘-clicked item: \(indexes())")
+        try await clickItem(0, [.shift, .command])
+        try check(indexes() == Array(0...8), "⌘⇧-click adds a range: \(indexes())")
+        try await clickItem(4)
+        try check(indexes() == [4], "plain click on a selected item: \(indexes())")
+        try await clickItem(2, .shift)
+        try check(indexes() == [2, 3, 4], "range from the newly clicked item: \(indexes())")
+        try await press("shift+right")
+        try check(indexes() == [3, 4], "Shift-arrow continues from the same anchor: \(indexes())")
     }
 
     private func filtersAndPreview() async throws {
