@@ -141,7 +141,7 @@ final class NavigationBar: NSView {
         }
         configure(back, "chevron.left", "Back (⌘[ or ⌥←)", #selector(BrowserViewController.goBack(_:)))
         configure(forward, "chevron.right", "Forward (⌘] or ⌥→)", #selector(BrowserViewController.goForward(_:)))
-        configure(up, "arrow.up", "Up to parent folder (⌘↑ or Backspace)", #selector(BrowserViewController.goUp(_:)))
+        configure(up, "arrow.up", "Up to parent folder (⌘↑)", #selector(BrowserViewController.goUp(_:)))
         configure(refresh, "arrow.clockwise", "Refresh (⌘R or F5)", #selector(BrowserViewController.refresh(_:)))
 
         modeControl.target = target

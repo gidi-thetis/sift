@@ -20,6 +20,7 @@ final class UITestRunner {
         let trash = workDir.appendingPathComponent("FakeTrash", isDirectory: true)
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         try? fm.createDirectory(at: trash, withIntermediateDirectories: true)
+        Places.trashOverride = trash
         FileOperations.trashItem = { url in
             let dest = FileOperations.uniqueDestination(for: url.lastPathComponent, in: trash, suffix: " trashed")
             try FileManager.default.moveItem(at: url, to: dest)
@@ -113,8 +114,9 @@ final class UITestRunner {
             ("rename onto an existing name shows an error and changes nothing", renameConflict),
             ("new folder is created, named, and undone", newFolder),
             ("⌘⌫ trashes, selects the next item; ⌘Z restores", trashAndUndo),
-            ("Delete key trashes several items; selection moves back at the end", trashSeveral),
-            ("⌘⌫ in the search field edits text and does not trash", noTrashWhileTyping),
+            ("⌫ (delete key) trashes; ⌘Z restores", trashWithDeleteKey),
+            ("fn⌫ trashes several items; selection moves back at the end", trashSeveral),
+            ("⌫ and ⌘⌫ in the search field edit text and do not trash", noTrashWhileTyping),
             ("copy, paste into another folder, paste again duplicates, undo", copyPaste),
             ("⌥⌘V moves items here; undo moves them back", moveHere),
             ("⌥⌘V into the folder they are already in does nothing", moveIntoSameFolder),
@@ -127,7 +129,7 @@ final class UITestRunner {
             ("filter box: glob as you type, ↓ into the list, bad regex flagged", searchField),
             ("sidebar: pin, go there, highlight follows, unpin", sidebar),
             ("address bar: relative path, file path, bad path, Esc", addressBar),
-            ("history: Backspace, ⌘[, ⌘], ⌘↑, ⌥← select where you came from", history),
+            ("history: ⌥↑, ⌘[, ⌘], ⌘↑, ⌥← select where you came from", history),
             ("files changed outside the app show up; selection survives", watcher),
             ("⇧⌘. shows and hides hidden files", hiddenFiles),
             ("⇧⌘R includes subfolders with Folder column and chip", subfolders),
@@ -138,6 +140,10 @@ final class UITestRunner {
             ("⌘T opens a tab in the same folder", newTab),
             ("⇧⌘F and ⇧⌘P open the filters panel and toggle the preview pane", filtersAndPreview),
             ("no two menu items share a shortcut", uniqueShortcuts),
+            ("Trash: ⇧⌘T and the sidebar show it; items there can't be trashed again", trashPlace),
+            ("Trash: dropping files on it in the sidebar trashes them", dropOnTrash),
+            ("Trash: without access, explains Full Disk Access", trashWithoutAccess),
+            ("thumbnails load after scrolling through a big folder", thumbnailsAfterScrolling),
         ]
     }
 
@@ -238,8 +244,9 @@ final class UITestRunner {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {
             if Date() > deadline {
+                let shown = names().prefix(15).joined(separator: ", ") + (names().count > 15 ? ", … (\(names().count))" : "")
                 throw Failure(description: "timed out waiting for \(what) — location \(model.location.lastPathComponent), "
-                    + "items [\(names().joined(separator: ", "))], selected [\(selected().joined(separator: ", "))]")
+                    + "items [\(shown)], selected [\(selected().joined(separator: ", "))]")
             }
             try await pause(0.025)
         }
@@ -256,6 +263,8 @@ final class UITestRunner {
     /// ⇧-letter and ⌘⌫ events. If the item is disabled, or for plain keys, a key event is posted
     /// to the event queue like a real key press.
     private func press(_ spec: String) async throws {
+        // Keys only reach an active app; if focus moved to another app mid-test, wait for it to return.
+        if !NSApp.isActive { await becomeActive() }
         let target = NSApp.keyWindow ?? window
         guard let event = Automation.keyEvent(spec, window: target) else { throw Failure(description: "bad key \(spec)") }
         var route = "event"
@@ -520,6 +529,28 @@ final class UITestRunner {
         try check(trashed().isEmpty, "trash still holds \(trashed())")
     }
 
+    private func trashWithDeleteKey() async throws {
+        select("b.txt")
+        try await press("backspace")
+        try await waitFor("b.txt trashed") { !self.exists("b.txt") }
+        try check(model.location == root.standardizedFileURL, "⌫ navigated to \(model.location.path)")
+        try await waitFor("next item selected") { self.selected() == ["c.txt"] }
+        try await press("backspace")
+        try await waitFor("c.txt trashed too") { !self.exists("c.txt") }
+        try check(trashed() == ["b.txt", "c.txt"], "trash holds \(trashed())")
+        try await press("cmd+z")
+        try await waitFor("c.txt restored") { self.exists("c.txt") }
+        try await press("cmd+z")
+        try await waitFor("b.txt restored") { self.exists("b.txt") }
+        select()
+        try await press("backspace")
+        try await pause(0.3)
+        try check(trashed().isEmpty && model.location == root.standardizedFileURL, "⌫ with nothing selected did something")
+        select("b.txt")
+        let item = menuItem(browser.contextMenu(), "Move to Trash")
+        try check(item?.keyEquivalent == "\u{8}" && item?.keyEquivalentModifierMask == [], "context menu doesn't show ⌫")
+    }
+
     private func trashSeveral() async throws {
         select("photo.png", "script.py")
         try await press("delete")
@@ -535,7 +566,10 @@ final class UITestRunner {
         try check(editor(in: window) != nil, "search field not focused")
         editor(in: window)!.insertText("abc", replacementRange: NSRange(location: 0, length: 0))
         try await press("cmd+backspace")
+        editor(in: window)!.insertText("xyz", replacementRange: NSRange(location: 0, length: 0))
+        try await press("backspace")
         try await pause(0.4)
+        try check(editor(in: window)?.string == "xy", "⌫ didn't edit the text: \(editor(in: window)?.string ?? "-")")
         try check(exists("b.txt"), "b.txt was trashed while typing")
         try check(trashed().isEmpty, "something was trashed: \(trashed())")
     }
@@ -768,6 +802,8 @@ final class UITestRunner {
         try check(browser.navBar.search.textColor == .systemRed, "bad regex not shown in red")
         try check(browser.statusBar.left.stringValue.contains("⚠︎"), "status: \(browser.statusBar.left.stringValue)")
         try check(names().count == 10, "bad regex should show everything, got \(names().count)")
+        try await press("cmd+alt+k")
+        try await waitFor("Clear All Filters empties the filter box") { self.browser.navBar.search.stringValue.isEmpty }
     }
 
     // MARK: Navigation
@@ -829,8 +865,8 @@ final class UITestRunner {
     private func history() async throws {
         try await enter("Photos")
         try check(browser.navBar.back.isEnabled, "Back disabled")
-        try await press("backspace")
-        try await waitFor("Backspace goes up") { self.model.location == self.root.standardizedFileURL }
+        try await press("alt+up")
+        try await waitFor("⌥↑ goes up") { self.model.location == self.root.standardizedFileURL }
         try await waitFor("and selects Photos") { self.selected() == ["Photos"] }
         try await press("cmd+[")
         try await waitFor("⌘[ back to Photos") { self.model.location.lastPathComponent == "Photos" }
@@ -952,6 +988,112 @@ final class UITestRunner {
         tab.performClose(nil)
         try await waitFor("tab closed") { (self.window.tabbedWindows?.count ?? 1) == 1 }
         window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Scrolling reuses cells and cancels their pending thumbnails; those must still load later.
+    private func thumbnailsAfterScrolling() async throws {
+        let many = root.deletingLastPathComponent().appendingPathComponent("many", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: many.path) {
+            try FileManager.default.createDirectory(at: many, withIntermediateDirectories: true)
+            let colors: [NSColor] = [.systemRed, .systemOrange, .systemYellow, .systemGreen, .systemTeal, .systemBlue,
+                                     .systemPurple, .systemPink]
+            for i in 0..<240 {
+                let data = Self.image(colors[i % colors.count].blended(withFraction: Double(i) / 300, of: .black)!,
+                                      i % 2 == 0 ? .png : .jpeg)
+                try data.write(to: many.appendingPathComponent(String(format: "img_%03d.%@", i, i % 2 == 0 ? "png" : "jpg")))
+            }
+        }
+        browser.setViewMode(.grid)
+        browser.navigate(to: many)
+        try await waitLoaded()
+        try await waitFor("240 images") { self.names().count == 240 }
+        let cv = browser.gridVC.collectionView
+        let clip = cv.enclosingScrollView!.contentView
+        func scroll(to y: CGFloat) {
+            clip.scroll(to: NSPoint(x: 0, y: max(0, min(y, cv.frame.height - clip.bounds.height))))
+            cv.enclosingScrollView!.reflectScrolledClipView(clip)
+            cv.layoutSubtreeIfNeeded()
+        }
+        func visibleCells() -> [GridItem] { cv.visibleItems().compactMap { $0 as? GridItem } }
+        // Fling down and back up, faster than thumbnails can finish.
+        for y in stride(from: 0, through: cv.frame.height, by: 120) {
+            scroll(to: y)
+            try await pause(0.01)
+        }
+        for y in stride(from: cv.frame.height, through: 0, by: -120) {
+            scroll(to: y)
+            try await pause(0.01)
+        }
+        scroll(to: 0)
+        try await waitFor("thumbnails at the top", timeout: 8) {
+            let cells = visibleCells()
+            return !cells.isEmpty && cells.allSatisfy(\.showsThumbnail)
+        }
+        scroll(to: cv.frame.height / 2)
+        try await waitFor("thumbnails in the middle", timeout: 8) {
+            let cells = visibleCells()
+            return !cells.isEmpty && cells.allSatisfy(\.showsThumbnail)
+        }
+    }
+
+    private func trashRow() -> Int? {
+        let sidebar = browser.sidebarVC
+        return sidebar.rows.indices.first { sidebar.place(at: $0)?.section == .trash }
+    }
+
+    private func trashPlace() async throws {
+        try check(trashRow() != nil, "no Trash in the sidebar")
+        try await press("cmd+shift+t")
+        try await waitFor("the (empty) Trash") { Places.isTrash(self.model.location) && !self.model.isLoading }
+        try await waitFor("empty message") { self.browser.contentVC.shownMessage == "The Trash is empty." }
+        try check(browser.sidebarVC.tableView.selectedRow == trashRow(), "sidebar doesn't highlight the Trash")
+        try check(window.title == "FakeTrash", "window title \(window.title)")
+
+        try await press("cmd+[")
+        try await waitFor("back") { self.model.location == self.root.standardizedFileURL }
+        select("b.txt")
+        try await press("backspace")
+        try await waitFor("b.txt trashed") { !self.exists("b.txt") }
+        browser.sidebarVC.tableView.selectRowIndexes([trashRow()!], byExtendingSelection: false)
+        try await waitFor("Trash from the sidebar") { Places.isTrash(self.model.location) && self.names() == ["b.txt"] }
+        try check(browser.contentVC.shownMessage == nil, "message over a non-empty Trash")
+
+        select("b.txt")
+        let trashItem = menuItem(NSApp.mainMenu!, "Move to Trash")!
+        try check(!browser.validateMenuItem(trashItem), "Move to Trash enabled inside the Trash")
+        try await press("backspace")
+        try await pause(0.4)
+        try check(trashed() == ["b.txt"], "trash holds \(trashed())")
+        try check(names() == ["b.txt"], "listing \(names())")
+    }
+
+    private func dropOnTrash() async throws {
+        let sidebar = browser.sidebarVC
+        let row = trashRow()!
+        let drag = FakeDrag(urls: [url("c.txt"), url("data.json")], mask: [.copy, .move, .generic], window: window)
+        let op = sidebar.tableView(sidebar.tableView, validateDrop: drag, proposedRow: row, proposedDropOperation: .on)
+        try check(op == .move, "drop on Trash: \(op)")
+        let copyOnly = FakeDrag(urls: [url("c.txt")], mask: [.copy], window: window)
+        try check(sidebar.tableView(sidebar.tableView, validateDrop: copyOnly, proposedRow: row, proposedDropOperation: .on) == [],
+                  "a copy-only drag shouldn't trash")
+        try check(sidebar.tableView(sidebar.tableView, acceptDrop: drag, row: row, dropOperation: .on), "drop refused")
+        try await waitFor("both trashed") { !self.exists("c.txt") && !self.exists("data.json") }
+        try check(trashed() == ["c.txt", "data.json"], "trash holds \(trashed())")
+        try check(model.location == root.standardizedFileURL, "dropping navigated away")
+        try await waitFor("listing updated") { !self.names().contains("c.txt") }
+        try await press("cmd+z")
+        try await waitFor("undo restores both") { self.exists("c.txt") && self.exists("data.json") }
+    }
+
+    private func trashWithoutAccess() async throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: trash.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: trash.path) }
+        try await press("cmd+shift+t")
+        try await waitFor("load error") { Places.isTrash(self.model.location) && self.model.loadError != nil }
+        try check(model.loadErrorIsPermission, "not recognised as a permission error: \(model.loadError ?? "-")")
+        try await waitFor("explanation") { self.browser.contentVC.shownMessage?.contains("Full Disk Access") == true }
+        let buttons = browser.contentVC.shownButtons.map(\.title)
+        try check(buttons == ["Open in Finder", "Open Privacy Settings"], "buttons \(buttons)")
     }
 
     private func uniqueShortcuts() async throws {

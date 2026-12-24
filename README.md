@@ -11,7 +11,9 @@ open build/Sift.app
 ```
 
 Requires macOS 14+ and Xcode / Swift 6 toolchain. The app is ad-hoc signed, so the first time you
-open Desktop/Documents/Downloads macOS asks for access (again after each rebuild).
+open Desktop/Documents/Downloads macOS asks for access (again after each rebuild). To show the Trash,
+Sift needs Full Disk Access (System Settings → Privacy & Security → Full Disk Access); without it,
+the Trash view offers to open the Trash in Finder instead.
 
 ## Filtering
 
@@ -53,10 +55,11 @@ A pattern containing `/` is matched against the path relative to the current fol
 | Type letters | Jump to name (repeat a letter to cycle) |
 | Return, ⌘↓, double-click | Open (folders open in place) |
 | Space, ⌘Y | Quick Look — arrows keep moving through the folder in display order |
-| Backspace, ⌘↑, ⌥↑ | Parent folder |
+| ⌘↑, ⌥↑ | Parent folder |
+| ⇧⌘T | Trash (also in the sidebar; drop files on it there to trash them) |
 | ⌘[ ⌘] or ⌥← ⌥→ | Back / Forward |
 | F2 | Rename |
-| ⌘⌫ or Delete (fwd) | Move to Trash (⌘Z to undo) |
+| ⌫ (delete), ⌘⌫ or fn⌫ | Move to Trash (⌘Z to undo) |
 | ⌘C / ⌘V / ⌥⌘V | Copy files / paste copies / move here |
 | ⌥⌘C | Copy path |
 | ⌘1 / ⌘2 | Thumbnails / Details |
@@ -81,7 +84,7 @@ and popover checkboxes, then check the window and the disk. They cover:
 - rename (F2), new folder, Trash, copy/paste and move-here, each with undo
 - drag & drop onto list rows, thumbnails and the sidebar
 - the column header ▾ popovers and their checkboxes, filter chips, sorting by header click
-- the filter box, the sidebar, the address bar, history and the folder watcher
+- the filter box, the sidebar (including the Trash), the address bar, history and the folder watcher
 - hidden files, subfolders mode, view switching, thumbnail row wrapping, Quick Look, tabs
 
 They run in a temporary folder with a stand-in Trash, a private clipboard and a separate defaults

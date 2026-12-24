@@ -10,9 +10,11 @@ final class GridItem: NSCollectionViewItem {
     private let background = NSView()
     private let thumb = NSImageView()
     private let label = NSTextField(wrappingLabelWithString: "")
-    private var request: QLThumbnailGenerator.Request?
+    private var request: ThumbnailProvider.Ticket?
     private var representedURL: URL?
     private var iconSize: CGFloat = 96
+    /// True once a real thumbnail (not the file-type icon) is shown.
+    private(set) var showsThumbnail = false
 
     override func loadView() {
         let root = FlippedView()
@@ -70,12 +72,15 @@ final class GridItem: NSCollectionViewItem {
         view.toolTip = item.name
         if let cached = ThumbnailProvider.shared.cached(for: item, pointSize: iconSize) {
             thumb.image = cached
+            showsThumbnail = true
         } else {
             thumb.image = IconProvider.icon(for: item)
+            showsThumbnail = false
             let url = item.url
             request = ThumbnailProvider.shared.load(for: item, pointSize: iconSize, scale: scale) { [weak self] image in
                 guard let self, self.representedURL == url else { return }
                 self.thumb.image = image
+                self.showsThumbnail = true
             }
         }
         view.needsLayout = true
@@ -87,6 +92,7 @@ final class GridItem: NSCollectionViewItem {
         request = nil
         representedURL = nil
         thumb.image = nil
+        showsThumbnail = false
     }
 }
 

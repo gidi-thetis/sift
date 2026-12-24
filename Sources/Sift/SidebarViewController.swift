@@ -3,7 +3,7 @@ import SiftCore
 
 /// Favorites, pinned folders ("Quick access") and mounted volumes.
 final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
-    enum Section { case favorites, pinned, volumes }
+    enum Section { case favorites, pinned, volumes, trash }
 
     enum Row {
         case header(String)
@@ -77,6 +77,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         if fm.fileExists(atPath: icloud.path) {
             r.append(.place(title: "iCloud Drive", url: icloud, symbol: "icloud", section: .favorites))
         }
+        r.append(.place(title: "Trash", url: Places.trash, symbol: "trash", section: .trash))
 
         let pinned = Prefs.pinned
         if !pinned.isEmpty {
@@ -189,12 +190,20 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
                    proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
         guard dropOperation == .on, let p = place(at: row), let host else { return [] }
+        if p.section == .trash {
+            // Like the Trash in the Dock: whatever is dropped is moved to the Trash.
+            let mask = info.draggingSourceOperationMask
+            guard !FileOps.fileURLs(from: info.draggingPasteboard).isEmpty else { return [] }
+            if !mask.intersection([.move, .generic]).isEmpty { return .move }
+            return mask.contains(.delete) ? .delete : []
+        }
         return host.dropOperation(for: info, into: p.url)
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
                    dropOperation: NSTableView.DropOperation) -> Bool {
         guard let p = place(at: row), let host else { return false }
+        if p.section == .trash { return host.trashDropped(FileOps.fileURLs(from: info.draggingPasteboard)) }
         return host.performDrop(info, into: p.url)
     }
 }
@@ -209,6 +218,10 @@ extension SidebarViewController: NSMenuDelegate {
     func fill(_ menu: NSMenu, forRow row: Int) {
         guard let p = place(at: row) else { return }
         menu.add("Open in New Tab", #selector(openInNewTab(_:)), target: self, represented: p.url)
+        if p.section == .trash {
+            menu.add("Open in Finder", #selector(openTrashInFinder(_:)), target: self)
+            return
+        }
         menu.add("Show in Finder", #selector(showInFinder(_:)), target: self, represented: p.url)
         if p.section == .pinned {
             menu.separator()
@@ -223,6 +236,10 @@ extension SidebarViewController: NSMenuDelegate {
     @objc private func openInNewTab(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
         host?.openInNewTab(url)
+    }
+
+    @objc private func openTrashInFinder(_ sender: NSMenuItem) {
+        Places.openTrashInFinder()
     }
 
     @objc private func showInFinder(_ sender: NSMenuItem) {

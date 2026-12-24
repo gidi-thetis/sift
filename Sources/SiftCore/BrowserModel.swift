@@ -23,6 +23,8 @@ public final class BrowserModel {
     public var keepFiltersOnNavigate = false
     public private(set) var isLoading = false
     public private(set) var loadError: String?
+    /// The last load failed because macOS denied access (e.g. the Trash without Full Disk Access).
+    public private(set) var loadErrorIsPermission = false
     public private(set) var truncated = false
 
     /// Called after `visibleItems` changes. `selectionHint`: nil = keep the current selection,
@@ -176,6 +178,7 @@ public final class BrowserModel {
         scanIncludedHidden = includeHidden
         isLoading = true
         loadError = nil
+        loadErrorIsPermission = false
         truncated = false
         onLoadingChanged?()
 
@@ -228,6 +231,7 @@ public final class BrowserModel {
                         self.allItems = []
                         self.sortedAll = []
                         self.loadError = Self.describe(error, url: url)
+                        self.loadErrorIsPermission = Self.isPermission(error)
                     }
                     self.applyFilters(selectionHint: self.takePendingSelection())
                     self.onLoadingChanged?()
@@ -236,9 +240,16 @@ public final class BrowserModel {
         }
     }
 
+    static func isPermission(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoPermissionError { return true }
+        let posix = (ns.domain == NSPOSIXErrorDomain ? ns : ns.userInfo[NSUnderlyingErrorKey] as? NSError)
+        return posix?.domain == NSPOSIXErrorDomain && (posix?.code == Int(EPERM) || posix?.code == Int(EACCES))
+    }
+
     private static func describe(_ error: Error, url: URL) -> String {
         let ns = error as NSError
-        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoPermissionError {
+        if isPermission(error) {
             return "You don't have permission to view “\(url.lastPathComponent)”."
         }
         if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError {

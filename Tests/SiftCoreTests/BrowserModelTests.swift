@@ -152,6 +152,7 @@ import Testing
         m.navigate(to: tmp.url.appendingPathComponent("nope"))
         try await loaded(m)
         #expect(m.loadError?.contains("doesn't exist") == true)
+        #expect(!m.loadErrorIsPermission)
         #expect(m.visibleItems.isEmpty)
 
         let locked = try tmp.dir("locked")
@@ -160,6 +161,7 @@ import Testing
         m.navigate(to: locked)
         try await loaded(m)
         #expect(m.loadError?.contains("permission") == true)
+        #expect(m.loadErrorIsPermission)
     }
 
     @Test func sortChangesReorder() async throws {

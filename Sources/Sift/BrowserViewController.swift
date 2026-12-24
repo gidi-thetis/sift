@@ -7,9 +7,11 @@ import SwiftUI
 /// Hosts the active pane plus an overlay for empty/error states.
 final class ContentContainerViewController: NSViewController {
     private let message = NSTextField(wrappingLabelWithString: "")
-    private let action = ClosureButton(title: "", handler: {})
+    private let actions = [ClosureButton(title: "", handler: {}), ClosureButton(title: "", handler: {})]
     private lazy var overlay: NSStackView = {
-        let s = NSStackView(views: [message, action])
+        let buttons = NSStackView(views: actions)
+        buttons.spacing = 8
+        let s = NSStackView(views: [message, buttons])
         s.orientation = .vertical
         s.spacing = 10
         s.translatesAutoresizingMaskIntoConstraints = false
@@ -45,13 +47,20 @@ final class ContentContainerViewController: NSViewController {
         current = pane
     }
 
-    func setMessage(_ text: String?, button: String? = nil, handler: (() -> Void)? = nil) {
+    func setMessage(_ text: String?, buttons: [(String, () -> Void)] = []) {
         overlay.isHidden = text == nil
         message.stringValue = text ?? ""
-        action.isHidden = button == nil
-        action.title = button ?? ""
-        action.handler = handler
+        for (i, button) in actions.enumerated() {
+            let spec = i < buttons.count ? buttons[i] : nil
+            button.isHidden = spec == nil
+            button.title = spec?.0 ?? ""
+            button.handler = spec?.1
+        }
     }
+
+    /// What the overlay shows (for tests): the message and the visible buttons.
+    var shownMessage: String? { overlay.isHidden ? nil : message.stringValue }
+    var shownButtons: [ClosureButton] { overlay.isHidden ? [] : actions.filter { !$0.isHidden } }
 }
 
 // MARK: -
@@ -66,7 +75,7 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
     let statusBar = StatusBar()
     private let splitVC = NSSplitViewController()
     let sidebarVC = SidebarViewController()
-    private let contentVC = ContentContainerViewController()
+    let contentVC = ContentContainerViewController()
     let previewVC = PreviewPaneViewController()
     let listVC = ListViewController()
     let gridVC = GridViewController()
@@ -76,6 +85,9 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
     private var quickLookItems: [FileItem] = []
     private var quickLookKeyMonitor: Any?
     private var promptDelegate: PromptFieldDelegate?
+    /// The last text the filter box sent. Filter updates arrive a moment later; by then the box may
+    /// hold newer typing, so a pattern that came from the box is never written back into it.
+    private var patternFromSearchField: String?
     private var cancellables = Set<AnyCancellable>()
 
     var onLocationChange: ((URL) -> Void)?
@@ -207,7 +219,9 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
 
     private func filtersChanged() {
         let f = model.filter
-        if navBar.search.stringValue != f.pattern { navBar.search.stringValue = f.pattern }
+        if navBar.search.stringValue != f.pattern && f.pattern != patternFromSearchField {
+            navBar.search.stringValue = f.pattern
+        }
         navBar.modeControl.selectedSegment = PatternMode.allCases.firstIndex(of: f.patternMode) ?? 0
         navBar.caseButton.state = f.caseSensitive ? .on : .off
         let error = f.nameMatcher.error
@@ -322,19 +336,25 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
     }
 
     private func updateEmptyState() {
-        if let error = model.loadError {
-            contentVC.setMessage(error, button: "Go to Enclosing Folder") { [weak self] in self?.model.goUp() }
+        let inTrash = Places.isTrash(model.location)
+        if model.loadError != nil && inTrash && model.loadErrorIsPermission {
+            contentVC.setMessage("macOS only lets apps show the Trash with Full Disk Access. To see it here, turn on Sift "
+                + "in System Settings → Privacy & Security → Full Disk Access, then quit and reopen Sift.",
+                buttons: [("Open in Finder", { Places.openTrashInFinder() }),
+                          ("Open Privacy Settings", { Places.openFullDiskAccessSettings() })])
+        } else if let error = model.loadError {
+            contentVC.setMessage(error, buttons: [("Go to Enclosing Folder", { [weak self] in self?.model.goUp() })])
         } else if model.visibleItems.isEmpty && !model.isLoading {
             if model.filter.hasActiveFilters {
-                contentVC.setMessage("No items match the current filters.", button: "Clear Filters") { [weak self] in
-                    self?.model.filter.clearAll()
-                }
+                contentVC.setMessage("No items match the current filters.",
+                                     buttons: [("Clear Filters", { [weak self] in self?.model.filter.clearAll() })])
             } else if !model.allItems.isEmpty && !model.filter.showHidden {
-                contentVC.setMessage("This folder only contains hidden items.", button: "Show Hidden Files") { [weak self] in
-                    self?.model.filter.showHidden = true
-                }
+                contentVC.setMessage(inTrash ? "The Trash is empty." : "This folder only contains hidden items.",
+                                     buttons: inTrash ? [] : [("Show Hidden Files", { [weak self] in
+                                         self?.model.filter.showHidden = true
+                                     })])
             } else {
-                contentVC.setMessage("This folder is empty.")
+                contentVC.setMessage(inTrash ? "The Trash is empty." : "This folder is empty.")
             }
         } else {
             contentVC.setMessage(nil)
@@ -461,6 +481,7 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
     }
 
     @objc func searchChanged(_ sender: NSSearchField) {
+        patternFromSearchField = sender.stringValue
         model.filter.pattern = sender.stringValue
     }
 
@@ -738,6 +759,11 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
     @objc func moveToTrash(_ sender: Any?) {
         let items = activePane.selectedItems
         guard !items.isEmpty else { return }
+        // Already in the Trash: there's nowhere further to move them.
+        guard !items.contains(where: { Places.isInTrash($0.url) }) else {
+            NSSound.beep()
+            return
+        }
         // Select the next item afterwards, so repeated deletes walk down the list.
         let visible = model.visibleItems
         let indexes = items.compactMap { item in visible.firstIndex(of: item) }
@@ -750,6 +776,23 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
             FileOps.present(error, in: view.window)
         }
         model.reload(selecting: next.map { [$0.url] } ?? [])
+    }
+
+    /// Files dropped on the Trash in the sidebar.
+    func trashDropped(_ urls: [URL]) -> Bool {
+        let urls = urls.filter { !Places.isInTrash($0) && !Places.isTrash($0) }
+        guard !urls.isEmpty else { return false }
+        do {
+            try FileOperations.trash(urls, undo: view.window?.undoManager)
+        } catch {
+            FileOps.present(error, in: view.window)
+        }
+        model.reload()
+        return true
+    }
+
+    @objc func goToTrash(_ sender: Any?) {
+        navigate(to: Places.trash)
     }
 
     @objc func newFolder(_ sender: Any?) {
@@ -926,7 +969,7 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
         }
 
         menu.add("Rename…", #selector(renameSelection(_:)), target: self).isEnabled = single != nil
-        menu.add("Move to Trash", #selector(moveToTrash(_:)), target: self, symbol: "trash")
+        menu.add("Move to Trash", #selector(moveToTrash(_:)), key: "\u{8}", mods: [], target: self, symbol: "trash")
         menu.separator()
         menu.add("Copy", #selector(copy(_:)), target: self, symbol: "doc.on.doc")
         menu.add("Copy Path", #selector(copyPath(_:)), target: self)
@@ -964,7 +1007,7 @@ final class BrowserViewController: NSViewController, NSMenuItemValidation, NSSea
         case #selector(copy(_:)):
             return !selection.isEmpty
         case #selector(moveToTrash(_:)):
-            return !selection.isEmpty && !isEditingText
+            return !selection.isEmpty && !isEditingText && !selection.contains { Places.isInTrash($0.url) }
         case #selector(renameSelection(_:)):
             return selection.count == 1 && !isEditingText
         case #selector(paste(_:)), #selector(moveItemsHere(_:)):

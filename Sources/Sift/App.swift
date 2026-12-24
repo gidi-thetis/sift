@@ -251,6 +251,7 @@ enum MainMenu {
             go.add(title, #selector(B.goToPlace(_:)), key: key,
                    mods: key == "l" ? [.command, .option] : [.command, .shift], represented: url)
         }
+        go.add("Trash", #selector(B.goToTrash(_:)), key: "t", mods: [.command, .shift])
         go.separator()
         go.add("Go to Folder…", #selector(B.editAddress(_:)), key: "g", mods: [.command, .shift])
         go.add("Edit Address", #selector(B.editAddress(_:)), key: "l")

@@ -19,12 +19,42 @@ enum IconProvider {
 }
 
 /// Quick Look thumbnails (images, video frames, PDFs, documents…), cached in memory.
+///
+/// Grid cells ask for thumbnails as they appear and cancel when they're reused for another file.
+/// Cells asking for the same thumbnail share one Quick Look request, which is only cancelled once
+/// nobody is waiting for it. A cancelled request is not a failure, and a real failure is retried once,
+/// so a file scrolled past before its thumbnail was ready still gets one when it comes back into view.
 @MainActor
 final class ThumbnailProvider {
     static let shared = ThumbnailProvider()
+
+    /// Identifies one waiting caller, for `cancel`.
+    struct Ticket {
+        fileprivate let key: NSString
+        fileprivate let id: Int
+    }
+
+    /// What to ask Quick Look for (kept so a failed request can be repeated).
+    private struct Spec {
+        let url: URL
+        let size: CGFloat
+        let scale: CGFloat
+        let iconMode: Bool
+    }
+
+    private struct Pending {
+        let attempt: Int
+        let request: QLThumbnailGenerator.Request
+        let spec: Spec
+        var waiters: [Int: (NSImage) -> Void]
+    }
+
     private let cache = NSCache<NSString, NSImage>()
-    /// Keys that produced no thumbnail, so we don't ask again.
-    private var misses = Set<NSString>()
+    private var pending: [NSString: Pending] = [:]
+    /// Failed attempts per key (cancellations don't count); after `maxAttempts` the icon stays.
+    private var failures: [NSString: Int] = [:]
+    private let maxAttempts = 2
+    private var nextID = 0
 
     private init() {
         cache.countLimit = 3000
@@ -46,36 +76,73 @@ final class ThumbnailProvider {
     /// Calls `completion` on the main thread only if a real thumbnail was produced.
     @discardableResult
     func load(for item: FileItem, pointSize: CGFloat, scale: CGFloat,
-              completion: @escaping (NSImage) -> Void) -> QLThumbnailGenerator.Request? {
+              completion: @escaping (NSImage) -> Void) -> Ticket? {
         guard !item.isDirectory, !item.isPackage else { return nil }
         let bucket = Self.bucket(for: pointSize)
-        let keyString = key(item, bucket) as String
-        let k = keyString as NSString
+        let k = key(item, bucket)
         if let hit = cache.object(forKey: k) {
             completion(hit)
             return nil
         }
-        if misses.contains(k) { return nil }
-        let request = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: bucket, height: bucket),
-                                                   scale: scale, representationTypes: .thumbnail)
-        // Photos and videos edge to edge; documents get Finder's page frame so text files don't look blank.
-        request.iconMode = !(item.kind == .image || item.kind == .video)
-        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
-            let image = rep?.nsImage
-            DispatchQueue.main.async {
-                let k = keyString as NSString
-                guard let image else {
-                    self.misses.insert(k)
-                    return
-                }
-                self.cache.setObject(image, forKey: k)
-                completion(image)
-            }
+        if failures[k, default: 0] >= maxAttempts { return nil }
+        nextID += 1
+        let ticket = Ticket(key: k, id: nextID)
+        if pending[k] != nil {
+            pending[k]?.waiters[ticket.id] = completion
+            return ticket
         }
-        return request
+        // Photos and videos edge to edge; documents get Finder's page frame so text files don't look blank.
+        let spec = Spec(url: item.url, size: bucket, scale: scale, iconMode: !(item.kind == .image || item.kind == .video))
+        start(spec, key: k, waiters: [ticket.id: completion])
+        return ticket
     }
 
-    func cancel(_ request: QLThumbnailGenerator.Request?) {
-        if let request { QLThumbnailGenerator.shared.cancel(request) }
+    private func start(_ spec: Spec, key k: NSString, waiters: [Int: (NSImage) -> Void]) {
+        nextID += 1
+        let attempt = nextID
+        let request = QLThumbnailGenerator.Request(fileAt: spec.url, size: CGSize(width: spec.size, height: spec.size),
+                                                   scale: spec.scale, representationTypes: .thumbnail)
+        request.iconMode = spec.iconMode
+        pending[k] = Pending(attempt: attempt, request: request, spec: spec, waiters: waiters)
+        let keyString = k as String
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, error in
+            let image = rep?.nsImage
+            let cancelled = (error as? QLThumbnailError)?.code == .requestCancelled
+            DispatchQueue.main.async {
+                self.finished(key: keyString as NSString, attempt: attempt, image: image, cancelled: cancelled)
+            }
+        }
+    }
+
+    private func finished(key k: NSString, attempt: Int, image: NSImage?, cancelled: Bool) {
+        // After a cancel, a newer attempt for the same key may be the pending one: leave it alone.
+        var current: Pending?
+        if let p = pending[k], p.attempt == attempt {
+            current = p
+            pending[k] = nil
+        }
+        if let image {
+            cache.setObject(image, forKey: k)
+            failures[k] = nil
+            for completion in current?.waiters.values.map({ $0 }) ?? [] { completion(image) }
+        } else if !cancelled {
+            failures[k, default: 0] += 1
+            // Quick Look can fail under load: ask once more for cells still showing this file.
+            if let current, !current.waiters.isEmpty, failures[k, default: 0] < maxAttempts {
+                start(current.spec, key: k, waiters: current.waiters)
+            }
+        }
+    }
+
+    /// The caller no longer needs the thumbnail (its cell shows another file now).
+    func cancel(_ ticket: Ticket?) {
+        guard let ticket, var p = pending[ticket.key] else { return }
+        p.waiters[ticket.id] = nil
+        if p.waiters.isEmpty {
+            pending[ticket.key] = nil
+            QLThumbnailGenerator.shared.cancel(p.request)
+        } else {
+            pending[ticket.key] = p
+        }
     }
 }

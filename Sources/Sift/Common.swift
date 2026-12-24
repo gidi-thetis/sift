@@ -36,7 +36,7 @@ func commonKeyAction(_ event: NSEvent) -> KeyAction {
     switch event.keyCode {
     case 36, 76: return mods.isEmpty ? .open : .none          // Return / Enter
     case 49: return mods.isEmpty ? .quickLook : .none         // Space
-    case 51: return mods.isEmpty ? .goUp : .none              // Backspace (⌘⌫ = trash via menu)
+    case 51: return mods.isEmpty ? .trash : .none             // ⌫, the Mac "delete" key (⌘⌫ via the menu)
     case 117: return mods.isEmpty ? .trash : .none            // Forward delete
     case 120: return mods.isEmpty ? .rename : .none           // F2
     case 96: return mods.isEmpty ? .refresh : .none           // F5
@@ -125,6 +125,38 @@ extension NSMenu {
 enum TestMode {
     static let isActive = CommandLine.arguments.contains("--ui-tests")
     static let defaultsSuite = "local.sift.browser.uitests"
+}
+
+/// Well-known folders.
+enum Places {
+    /// UI tests point the Trash at a stand-in folder.
+    static var trashOverride: URL?
+
+    static var trash: URL {
+        trashOverride ?? FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+    }
+
+    static func isTrash(_ url: URL) -> Bool {
+        url.standardizedFileURL.path == trash.standardizedFileURL.path
+    }
+
+    /// True for items inside the Trash (not the Trash itself).
+    static func isInTrash(_ url: URL) -> Bool {
+        url.standardizedFileURL.path.hasPrefix(trash.standardizedFileURL.path + "/")
+    }
+
+    /// Opens the Trash in Finder (which can always show it).
+    static func openTrashInFinder() {
+        let finder = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
+        NSWorkspace.shared.open([trash], withApplicationAt: finder, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    static func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
 }
 
 /// User defaults wrapper.
